@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>GPGPU Particle Engine | Modular Design</title>
+    <style>
+        body { margin: 0; background: #000; overflow: hidden; color: #0f0; font-family: 'Courier New', monospace; }
+        #canvas-container { position: absolute; width: 100%; height: 100%; }
+        #vj-console {
+            position: fixed; top: 20px; left: 20px; z-index: 100;
+            padding: 15px; background: rgba(0, 20, 0, 0.8);
+            border: 1px solid #0f0; pointer-events: none;
+        }
+        .vj-stat { font-size: 12px; margin-bottom: 5px; }
+    </style>
+</head>
+<body>
+
+    <div id="vj-console">
+        <div class="vj-stat">SYSTEM: GPGPU_CORE_ACTIVE</div>
+        <div class="vj-stat">PARTICLES: 1,048,576</div>
+        <div id="fps" class="vj-stat">FPS: --</div>
+        <div id="field" class="vj-stat">FIELD: CURL_NOISE_4D</div>
+    </div>
+    <div id="canvas-container"></div>
+
+    <script async src="https://unpkg.com/es-module-shims@1.6.3/dist/es-module-shims.js"></script>
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/",
+                "gsap": "https://cdn.skypack.dev/gsap"
+            }
+        }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { GPUComputationRenderer } from 'three/addons/misc/GPUComputationRenderer.js';
+        import gsap from 'gsap';
+
+        // --- 1. Shaders.js (着色器仓库) ---
+        const Shaders = {
+            simulationVS: `void main() { gl_Position = vec4(position, 1.0); }`,
+            posFragment: `
+                void main() {
+                    vec2 uv = gl_FragCoord.xy / resolution.xy;
+                    vec4 pos = texture2D(uPos, uv);
+                    vec4 vel = texture2D(uVel, uv);
+                    pos.xyz += vel.xyz * 0.016; // 简单的积分步长
+                    gl_FragColor = pos;
+                }
+            `,
+            velFragment: `
+                uniform float uTime;
+                uniform float uPinch;
+                // 模拟简单的 Curl Noise 矢量场逻辑
+                vec3 getField(vec3 p) {
+                    return vec3(sin(p.y * 2.0 + uTime), cos(p.x * 2.0 + uTime), sin(p.z + uTime));
+                }
+                void main() {
+                    vec2 uv = gl_FragCoord.xy / resolution.xy;
+                    vec3 pos = texture2D(uPos, uv).xyz;
+                    vec3 vel = texture2D(uVel, uv).xyz;
+                    vec3 acc = getField(pos) * (1.0 + uPinch * 5.0);
+                    vel = vel * 0.95 + acc * 0.01; // 阻尼积分
+                    gl_FragColor = vec4(vel, 1.0);
+                }
+            `,
+            renderVS: `
+                uniform sampler2D uPosMap;
+                void main() {
+                    vec4 pos = texture2D(uPosMap, position.xy);
+                    vec4 mvPosition = modelViewMatrix * vec4(pos.xyz, 1.0);
+                    gl_PointSize = 1.0 * (300.0 / -mvPosition.z);
+                    gl_Position = projectionMatrix * mvPosition;
+                }
+            `,
+            renderFS: `
+                void main() {
+                    gl_FragColor = vec4(0.0, 1.0, 0.5, 0.8);
+                }
+            `
+        };
+
+        // --- 2. Engine.js (算力管线) ---
+        class Engine {
+            constructor() {
+                this.scene = new THREE.Scene();
+                this.camera = new THREE.PerspectiveCamera(75, window.innerWidth/window.innerHeight, 0.1, 1000);
+                this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+                this.renderer.setSize(window.innerWidth, window.innerHeight);
+                document.getElementById('canvas-container').appendChild(this.renderer.domElement);
+                
+                this.initGPGPU();
+                this.initParticles();
+            }
+
+            initGPGPU() {
+                const size = 1024; // 1024x1024 = 100万粒子
+                this.gpuCompute = new GPUComputationRenderer(size, size, this.renderer);
+                
+                const posTex = this.gpuCompute.createTexture();
+                const velTex = this.gpuCompute.createTexture();
+                
+                // 随机分布初始化
+                const posData = posTex.image.data;
+                for(let i=0; i<posData.length; i+=4) {
+                    posData[i] = (Math.random()-0.5)*5;
+                    posData[i+1] = (Math.random()-0.5)*5;
+                    posData[i+2] = (Math.random()-0.5)*5;
+                }
+
+                this.posVar = this.gpuCompute.addVariable("uPos", Shaders.posFragment, posTex);
+                this.velVar = this.gpuCompute.addVariable("uVel", Shaders.velFragment, velTex);
+                
+                this.gpuCompute.setVariableDependencies(this.posVar, [this.posVar, this.velVar]);
+                this.gpuCompute.setVariableDependencies(this.velVar, [this.posVar, this.velVar]);
+                
+                this.velVar.material.uniforms.uTime = { value: 0 };
+                this.velVar.material.uniforms.uPinch = { value: 0 };
+                
+                this.gpuCompute.init();
+            }
+
+            initParticles() {
+                const size = 1024;
+                const geometry = new THREE.BufferGeometry();
+                const positions = new Float32Array(size * size * 3);
+                for(let i=0; i < size * size; i++) {
+                    positions[i*3] = (i % size) / size;
+                    positions[i*3+1] = Math.floor(i / size) / size;
+                }
+                geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+                
+                this.material = new THREE.ShaderMaterial({
+                    uniforms: { uPosMap: { value: null } },
+                    vertexShader: Shaders.renderVS,
+                    fragmentShader: Shaders.renderFS,
+                    transparent: true,
+                    blending: THREE.AdditiveBlending
+                });
+                
+                this.points = new THREE.Points(geometry, this.material);
+                this.scene.add(this.points);
+                this.camera.position.z = 10;
+            }
+
+            render(t) {
+                this.velVar.material.uniforms.uTime.value = t * 0.001;
+                this.gpuCompute.compute();
+                this.material.uniforms.uPosMap.value = this.gpuCompute.getCurrentRenderTarget(this.posVar).texture;
+                this.renderer.render(this.scene, this.camera);
+            }
+        }
+
+        // --- 3. Cinematics.js (运镜系统) ---
+        class Cinematics {
+            constructor(camera) {
+                this.camera = camera;
+                this.initSequence();
+            }
+            initSequence() {
+                gsap.to(this.camera.position, {
+                    z: 15, duration: 5, repeat: -1, yoyo: true, ease: "sine.inOut"
+                });
+            }
+        }
+
+        // --- 4. Controller.js (I/O 绑定) ---
+        class Controller {
+            constructor(engine) {
+                this.engine = engine;
+                window.addEventListener('mousemove', (e) => {
+                    const normalizedX = e.clientX / window.innerWidth;
+                    // 将鼠标位置映射到 GPGPU 的 uPinch Uniform
+                    this.engine.velVar.material.uniforms.uPinch.value = normalizedX;
+                });
+            }
+        }
+
+        // --- Main Execution ---
+        const engine = new Engine();
+        new Cinematics(engine.camera);
+        new Controller(engine);
+
+        function animate(t) {
+            requestAnimationFrame(animate);
+            engine.render(t);
+            if(Math.random() > 0.9) document.getElementById('fps').innerText = `FPS: ${Math.round(1000/(performance.now()-t) || 60)}`;
+        }
+        animate(0);
+
+    </script>
+</body>
+</html>
